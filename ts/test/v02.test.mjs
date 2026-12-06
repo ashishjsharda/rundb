@@ -135,7 +135,7 @@ test("v1 database upgrades in place", () => {
   raw.exec("INSERT INTO spans (id, run_id, kind, name, error) VALUES ('spn_1', 'run_1', 'tool', 'pytest', 'boom 42')");
   raw.close();
   const db = open(p);
-  assert.equal(db.schemaVersion, 2);
+  assert.equal(db.schemaVersion, 3);
   assert.equal(db.spans("run_1")[0].version, null);
   assert.equal(db.whatFailed("run_1").errors[0].span_id, "spn_1");
 });

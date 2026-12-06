@@ -31,6 +31,9 @@ RunDB gives agents a memory they can query:
   next time the same error appears, even from a different tool.
 - ⏳ **Stale-fix detection.** Fixes are stamped with your git commit and lockfile hashes,
   and flagged when your dependencies change.
+- ⏪ **Checkpoints and rollback.** Save the agent's working state at safe points,
+  roll back to a known-good one when a step breaks things, diff two states and
+  replay the path that worked. Nothing is ever deleted.
 - 🔌 **MCP server built in**, so Claude Code, Cursor and other agents can use
   it with no glue code.
 - 📦 **Zero dependencies.** Pure Python standard library.
@@ -85,7 +88,8 @@ claude mcp add rundb -- rundb mcp
 ```
 
 Tools: `start_run`, `log_span`, `end_run`, `fork_run`, `what_failed`,
-`remember`, `recall`, `search`, `list_runs`, `get_run`, `sql` (read-only).
+`remember`, `recall`, `search`, `list_runs`, `get_run`, `checkpoint`, `get_state`,
+`rollback`, `diff_state`, `replay`, `sql` (read-only).
 
 ## CLI
 
@@ -95,6 +99,8 @@ rundb runs                  # recent runs
 rundb tail -f               # follow the latest run live
 rundb search "timeout"      # full-text search
 rundb failed my-repo        # errors plus a suggested next step
+rundb rollback <run_id>     # new run from the last checkpoint before the error
+rundb replay <run_id>       # the path that led to this run
 rundb sql "select * from runs limit 5"
 ```
 
@@ -110,6 +116,9 @@ rundb sql "select * from runs limit 5"
 | `remember(workspace, key, value, fixes=span)` | Save a durable fix |
 | `search(query, **filters)` | Ranked full-text search |
 | `what_failed(run or workspace)` | Errors, known fixes, next step |
+| `checkpoint(run, state, label)` | Save the agent's state at this point |
+| `rollback(run, to=label)` | New run starting from an earlier checkpoint |
+| `state(run)`, `diff_state(a, b)`, `replay(run)` | Current state, what changed, how it got here |
 | `sql(query, params)` | Plain SQL |
 
 ## Also available

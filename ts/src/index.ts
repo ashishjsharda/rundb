@@ -36,6 +36,7 @@ export interface Run {
   started_at: string;
   ended_at: string | null;
   meta: string;
+  from_checkpoint_id: string | null;
 }
 export type RunLike = string | { id: string };
 
@@ -125,7 +126,57 @@ function splitText(text: string, size = 2000): string[] {
   return out;
 }
 
-export interface StartRunOptions { model?: string | null; parentRunId?: RunLike | null; branchName?: string; meta?: unknown }
+export interface StartRunOptions {
+  model?: string | null; parentRunId?: RunLike | null; branchName?: string; meta?: unknown;
+  /** @internal set by forkRun / rollback */
+  _fromCheckpoint?: string | null;
+}
+export type State = Record<string, unknown>;
+export interface Checkpoint {
+  id: string; run_id: string; span_id: string | null; label: string | null; state: State;
+  sha256: string; created_at: string;
+}
+export interface ReplayStep {
+  type: "span" | "checkpoint"; run_id: string; id: string; at: string;
+  kind?: string; name?: string; version?: string | null; input?: string | null; output?: string | null;
+  error?: string | null; label?: string | null; sha256?: string;
+}
+export interface Replay {
+  run_id: string;
+  path: { run_id: string; branch_name: string; status: string; steps: number; until: Row | null }[];
+  steps: ReplayStep[];
+}
+export interface StateDiff {
+  a: string; b: string; equal: boolean;
+  added: Record<string, unknown>; removed: Record<string, unknown>;
+  changed: Record<string, { from: unknown; to: unknown }>;
+}
+
+function canon(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(canon);
+  if (v && typeof v === "object") {
+    return Object.fromEntries(Object.keys(v as object).sort().map((k) => [k, canon((v as Row)[k])]));
+  }
+  if (typeof v === "number" && !Number.isFinite(v)) throw new RunDBError("state cannot contain NaN or Infinity");
+  return v;
+}
+
+/** Stable JSON for hashing: sorted keys, no spaces. Matches canonical_json() in Python. */
+export function canonicalJson(value: unknown): string {
+  return JSON.stringify(canon(value));
+}
+
+const isObj = (v: unknown): v is Row => !!v && typeof v === "object" && !Array.isArray(v);
+
+function diffInto(a: Row, b: Row, prefix: string, out: StateDiff): void {
+  for (const k of [...new Set([...Object.keys(a), ...Object.keys(b)])].sort()) {
+    const path = prefix + k;
+    if (!(k in b)) out.removed[path] = a[k];
+    else if (!(k in a)) out.added[path] = b[k];
+    else if (isObj(a[k]) && isObj(b[k])) diffInto(a[k], b[k], path + ".", out);
+    else if (canonicalJson(a[k]) !== canonicalJson(b[k])) out.changed[path] = { from: a[k], to: b[k] };
+  }
+}
 export interface LogSpanOptions {
   input?: unknown; output?: unknown; error?: unknown; tokensIn?: number; tokensOut?: number;
   parentSpanId?: string; startedAt?: string; endedAt?: string; meta?: unknown;
@@ -267,10 +318,12 @@ export class RunDB {
     const id = newId("run");
     this.batch(() => {
       const wid = this.workspace(workspace)!;
-      this.insert("runs", {
+      const cols: Row = {
         id, workspace_id: wid, parent_run_id: rid(opts.parentRunId), branch_name: opts.branchName ?? "main",
         status: "running", goal, model: opts.model ?? null, started_at: nowIso(), meta: toJson(opts.meta),
-      });
+      };
+      if (opts._fromCheckpoint) cols.from_checkpoint_id = opts._fromCheckpoint;
+      this.insert("runs", cols);
       this.event(id, "info", "run started", { goal, model: opts.model ?? null });
     });
     return this.getRun(id);
@@ -340,14 +393,25 @@ export class RunDB {
     return ids;
   }
 
-  /** New run linked by parent_run_id. Spans are not copied. A running parent is closed as 'forked'. */
-  forkRun(runId: RunLike, goal?: string | null, opts: { branchName?: string; model?: string } = {}): Run {
+  /**
+   * New run linked by parent_run_id. Spans are not copied. A running parent is closed as 'forked'.
+   * fromCheckpoint: checkpoint id or label in this run's lineage; the new run starts from its state.
+   */
+  forkRun(runId: RunLike, goal?: string | null,
+    opts: { branchName?: string; model?: string; fromCheckpoint?: string } = {}): Run {
     const parent = this.getRun(runId);
     return this.batch(() => {
+      const cp = opts.fromCheckpoint ? this.getCheckpoint(opts.fromCheckpoint, { run: parent.id }) : null;
       const n = Number(this.one("SELECT count(*) AS n FROM runs WHERE parent_run_id = ?", [parent.id])!.n);
       const child = this.startRun(parent.workspace_id, goal ?? parent.goal, {
-        model: opts.model ?? parent.model, parentRunId: parent.id, branchName: opts.branchName ?? `fork-${n + 1}`,
+        model: opts.model ?? parent.model, parentRunId: parent.id,
+        branchName: opts.branchName ?? `${cp ? "rollback" : "fork"}-${n + 1}`,
+        _fromCheckpoint: cp?.id ?? null,
       });
+      if (cp) {
+        this.event(child.id, "info", `started from checkpoint ${cp.id}` + (cp.label ? ` (${cp.label})` : ""),
+          { checkpoint_id: cp.id, checkpoint_run_id: cp.run_id });
+      }
       if (parent.status === "running") this.endRun(parent.id, "forked", `forked into ${child.id}`);
       else this.event(parent.id, "info", `forked into ${child.id}`, { child: child.id });
       return child;
@@ -712,6 +776,11 @@ export class RunDB {
     }
 
     const memories = errors.length ? this.relatedFixes(errors, repeated, wid) : [];
+    let rollbackTo: Row | null = null;
+    if (scope.type === "run" && errors.length) {
+      const good = this.lastGoodCheckpoint(tid!);
+      if (good) rollbackTo = { id: good.id, run_id: good.run_id, label: good.label ?? null, created_at: good.at };
+    }
     if (opts.tool) scope.tool = opts.tool;
     if (opts.version) scope.version = opts.version;
 
@@ -723,7 +792,8 @@ export class RunDB {
       related_memories: memories,
       resolved_by: resolvedBy,
       running,
-      suggested_next_step: suggest(errors, repeated, memories, resolvedBy, running),
+      rollback_to: rollbackTo,
+      suggested_next_step: suggest(errors, repeated, memories, resolvedBy, running, rollbackTo),
     };
   }
 
@@ -760,6 +830,187 @@ export class RunDB {
     // stable sort: fresh fixes first, ranking otherwise preserved
     return out.map((m, i) => [m, i] as const)
       .sort((a, b) => Number(a[0].stale) - Number(b[0].stale) || a[1] - b[1]).map(([m]) => m);
+  }
+
+  // ---------------------------------------------------------------- state: checkpoints
+
+  /**
+   * Snapshot the agent's working state (a JSON object) at this point of the run.
+   * merge: shallow-merge into the current state (null removes a key); with no state it
+   * re-snapshots the current state, e.g. to label it. Checkpoints are append-only.
+   */
+  checkpoint(runId: RunLike, state: State | null = null, label: string | null = null,
+    opts: { merge?: boolean } = {}): string {
+    const r = rid(runId)!;
+    const id = newId("cp");
+    this.batch(() => {
+      const run = this.getRun(r);
+      if (run.status !== "running") {
+        throw new RunDBError(`run ${r} already ended with status '${run.status}'; fork it to continue`);
+      }
+      let next: unknown;
+      if (opts.merge) {
+        const cur = this.state(r);
+        for (const [k, v] of Object.entries(state ?? {})) {
+          if (v === null || v === undefined) delete cur[k]; else cur[k] = v;
+        }
+        next = cur;
+      } else {
+        if (state == null) throw new RunDBError("state is required unless merge is true");
+        next = state;
+      }
+      if (!isObj(next)) throw new RunDBError("state must be a JSON object");
+      const text = canonicalJson(next);
+      const sha = createHash("sha256").update(text, "utf8").digest("hex");
+      const last = this.one("SELECT id FROM spans WHERE run_id = ? ORDER BY rowid DESC LIMIT 1", [r]);
+      this.insert("checkpoints", {
+        id, run_id: r, span_id: last?.id ?? null, label, state: text, sha256: sha, created_at: nowIso(),
+      });
+      this.event(r, "info", "checkpoint" + (label ? ` ${label}` : "") + ` (${Object.keys(next).length} keys)`,
+        { checkpoint_id: id, sha256: sha });
+    });
+    return id;
+  }
+
+  /** A checkpoint by id, or by label (latest with that label in `run`'s lineage). */
+  getCheckpoint(idOrLabel: string, opts: { run?: RunLike } = {}): Checkpoint {
+    let row = this.one("SELECT * FROM checkpoints WHERE id = ?", [idOrLabel]);
+    const lineage = opts.run != null ? this.lineage(opts.run).map((r) => r.id) : null;
+    if (!row && lineage?.length) {
+      row = this.one(`SELECT * FROM checkpoints WHERE label = ? AND run_id IN (${lineage.map(() => "?").join(",")})
+                      ORDER BY rowid DESC LIMIT 1`, [idOrLabel, ...lineage]);
+    }
+    if (!row) throw new RunDBError(`checkpoint not found: ${idOrLabel}`);
+    if (lineage && !lineage.includes(row.run_id)) {
+      throw new RunDBError(`checkpoint ${row.id} is not in the lineage of run ${rid(opts.run)}`);
+    }
+    return { ...row, state: JSON.parse(row.state) } as Checkpoint;
+  }
+
+  /** Checkpoints of a run (or its whole lineage, oldest first), with parsed state. */
+  checkpoints(runId: RunLike, opts: { lineage?: boolean } = {}): Checkpoint[] {
+    const ids = opts.lineage ? this.lineage(runId).map((r) => r.id) : [rid(runId)!];
+    return this.all(`SELECT * FROM checkpoints WHERE run_id IN (${ids.map(() => "?").join(",")})
+                     ORDER BY created_at, rowid`, ids)
+      .map((r) => ({ ...r, state: JSON.parse(r.state) }) as Checkpoint);
+  }
+
+  private headCheckpoint(runId: string): Row | undefined {
+    let run = this.getRun(runId);
+    let before: string | null = null;
+    for (let i = 0; i < 1000; i++) {
+      const row = before === null
+        ? this.one("SELECT * FROM checkpoints WHERE run_id = ? ORDER BY rowid DESC LIMIT 1", [run.id])
+        : this.one("SELECT * FROM checkpoints WHERE run_id = ? AND created_at <= ? ORDER BY rowid DESC LIMIT 1",
+          [run.id, before]);
+      if (row) return row;
+      if (run.from_checkpoint_id) return this.one("SELECT * FROM checkpoints WHERE id = ?", [run.from_checkpoint_id]);
+      if (!run.parent_run_id) return undefined;
+      before = run.started_at;
+      run = this.getRun(run.parent_run_id);
+    }
+    return undefined;
+  }
+
+  /** Current state: latest checkpoint on the run's path through forks and rollbacks. {} if none. */
+  state(runId: RunLike): State {
+    const row = this.headCheckpoint(rid(runId)!);
+    return row ? JSON.parse(row.state) : {};
+  }
+
+  /**
+   * Start a new run from an earlier checkpoint. Nothing is deleted; the failed attempt stays in
+   * the lineage. to: checkpoint id or label; default: last checkpoint before the latest error.
+   */
+  rollback(runId: RunLike, to?: string | null, opts: { goal?: string; branchName?: string } = {}): Run {
+    const r = rid(runId)!;
+    let target = to ?? null;
+    if (!target) {
+      const good = this.lastGoodCheckpoint(r);
+      if (!good) throw new RunDBError(`no checkpoint to roll back to in the lineage of ${r}`);
+      target = good.id;
+    }
+    return this.forkRun(r, opts.goal ?? null, { branchName: opts.branchName, fromCheckpoint: target });
+  }
+
+  private lastGoodCheckpoint(runId: string): ReplayStep | null {
+    const steps = this.replay(runId).steps;
+    let lastError = -1;
+    steps.forEach((s, i) => { if (s.type === "span" && s.error) lastError = i; });
+    const good = steps.slice(0, lastError >= 0 ? lastError : steps.length).filter((s) => s.type === "checkpoint");
+    return good.length ? good[good.length - 1] : null;
+  }
+
+  /** Compare two states; a / b are checkpoint ids or run ids (their current state). */
+  diffState(a: string | RunLike, b: string | RunLike): StateDiff {
+    const out: StateDiff = { a: rid(a)!, b: rid(b)!, equal: false, added: {}, removed: {}, changed: {} };
+    diffInto(this.resolveState(a), this.resolveState(b), "", out);
+    out.equal = !Object.keys(out.added).length && !Object.keys(out.removed).length && !Object.keys(out.changed).length;
+    return out;
+  }
+
+  private resolveState(ref: string | RunLike): State {
+    const key = rid(ref) ?? "";
+    const row = this.one("SELECT state FROM checkpoints WHERE id = ?", [key]);
+    if (row) return JSON.parse(row.state);
+    if (this.one("SELECT 1 AS x FROM runs WHERE id = ?", [key])) return this.state(key);
+    throw new RunDBError(`no checkpoint or run with id '${key}'`);
+  }
+
+  /** Effective history of a run across forks and rollbacks, oldest first (spans + checkpoints). */
+  replay(runId: RunLike): Replay {
+    const id = rid(runId)!;
+    const segments: [Run, Row | null][] = [];
+    let run = this.getRun(id);
+    let cut: Row | null = null;
+    for (let i = 0; i < 1000; i++) {
+      segments.push([run, cut]);
+      if (run.from_checkpoint_id) {
+        const cp = this.one("SELECT id, run_id FROM checkpoints WHERE id = ?", [run.from_checkpoint_id])!;
+        cut = { checkpoint_id: cp.id };
+        run = this.getRun(cp.run_id);
+      } else if (run.parent_run_id) {
+        cut = { before: run.started_at };
+        run = this.getRun(run.parent_run_id);
+      } else break;
+    }
+    const steps: ReplayStep[] = [];
+    const path: Replay["path"] = [];
+    for (const [segRun, segCut] of segments.reverse()) {
+      let own = this.runSteps(segRun.id);
+      if (segCut?.checkpoint_id) {
+        const idx = own.findIndex((s) => s.type === "checkpoint" && s.id === segCut.checkpoint_id);
+        own = own.slice(0, idx + 1);
+      } else if (segCut) {
+        own = own.filter((s) => s.at <= segCut.before);
+      }
+      path.push({ run_id: segRun.id, branch_name: segRun.branch_name, status: segRun.status, steps: own.length,
+        until: segCut });
+      steps.push(...own);
+    }
+    return { run_id: id, path, steps };
+  }
+
+  private runSteps(runId: string): ReplayStep[] {
+    const spans = this.all(`SELECT id, kind, name, version, input, output, error, started_at AS at
+                            FROM spans WHERE run_id = ? ORDER BY started_at, rowid`, [runId]);
+    const cps = this.all(`SELECT id, span_id, label, sha256, created_at AS at FROM checkpoints
+                          WHERE run_id = ? ORDER BY rowid`, [runId]);
+    const after = new Map<string | null, ReplayStep[]>();
+    for (const { span_id, ...c } of cps) {
+      const list = after.get(span_id) ?? [];
+      list.push({ type: "checkpoint", run_id: runId, ...c } as ReplayStep);
+      after.set(span_id, list);
+    }
+    const out: ReplayStep[] = [...(after.get(null) ?? [])];
+    after.delete(null);
+    for (const s of spans) {
+      out.push({ type: "span", run_id: runId, ...s } as ReplayStep);
+      out.push(...(after.get(s.id) ?? []));
+      after.delete(s.id);
+    }
+    for (const rest of after.values()) out.push(...rest);
+    return out;
   }
 
   // ---------------------------------------------------------------- raw SQL

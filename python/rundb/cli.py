@@ -115,6 +115,31 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--kind", choices=MEMORY_KINDS)
     c.add_argument("--tool")
 
+    c = cmd("checkpoint", "snapshot a run's state (JSON object) and print the checkpoint id")
+    c.add_argument("run_id")
+    c.add_argument("state", nargs="?", help="JSON object, or - to read stdin (omit with --merge to relabel)")
+    c.add_argument("--label", "-l")
+    c.add_argument("--merge", action="store_true", help="merge keys into the current state (null removes)")
+
+    c = cmd("state", "print a run's current state")
+    c.add_argument("run_id")
+
+    c = cmd("checkpoints", "list a run's checkpoints")
+    c.add_argument("run_id")
+    c.add_argument("--lineage", action="store_true", help="include ancestor runs")
+
+    c = cmd("rollback", "start a new run from an earlier checkpoint and print its id")
+    c.add_argument("run_id")
+    c.add_argument("to", nargs="?", help="checkpoint id or label (default: last one before the latest error)")
+    c.add_argument("--goal")
+
+    c = cmd("diff", "compare two states (checkpoint ids or run ids)")
+    c.add_argument("a")
+    c.add_argument("b")
+
+    c = cmd("replay", "the effective history of a run across forks and rollbacks")
+    c.add_argument("run_id")
+
     cmd("mcp", "run the MCP server on stdio")
     return p
 
@@ -269,6 +294,45 @@ def _dispatch(db: RunDB, args: argparse.Namespace) -> int | None:
         mid = db.remember(args.workspace, args.key, args.value, kind=args.kind, source_run_id=args.run,
                           fixes=args.fixes, tool=args.tool)
         _out(args, {"memory_id": mid}, mid)
+
+    elif c == "checkpoint":
+        raw = sys.stdin.read() if args.state == "-" else args.state
+        state = json.loads(raw) if raw else None
+        cid = db.checkpoint(args.run_id, state, args.label, merge=args.merge)
+        _out(args, {"checkpoint_id": cid}, cid)
+
+    elif c == "state":
+        _out(args, db.state(args.run_id))
+
+    elif c == "checkpoints":
+        rows = db.checkpoints(args.run_id, lineage=args.lineage)
+        for r in rows:
+            r["keys"] = ", ".join(sorted(r["state"]))
+        _out(args, rows, _table(rows, ["id", "run_id", "label", "created_at", "keys"], {"keys": 50}))
+
+    elif c == "rollback":
+        run = db.rollback(args.run_id, args.to, goal=args.goal)
+        _out(args, run, run.id)
+
+    elif c == "diff":
+        d = db.diff_state(args.a, args.b)
+        lines = ([f"+ {k} = {json.dumps(v)}" for k, v in d["added"].items()]
+                 + [f"- {k} = {json.dumps(v)}" for k, v in d["removed"].items()]
+                 + [f"~ {k}: {json.dumps(v['from'])} -> {json.dumps(v['to'])}" for k, v in d["changed"].items()])
+        _out(args, d, "\n".join(lines) if lines else "(states are equal)")
+
+    elif c == "replay":
+        r = db.replay(args.run_id)
+        lines = []
+        for s in r["steps"]:
+            if s["type"] == "checkpoint":
+                lines.append(f"{s['at']}  {s['run_id']}  ◆ checkpoint {s['label'] or ''} {s['id']}")
+            else:
+                mark = "✗" if s["error"] else "✓"
+                detail = s["error"] or s["output"] or ""
+                lines.append(f"{s['at']}  {s['run_id']}  {mark} {s['kind']} {s['name']}  "
+                             f"{clip(str(detail).replace(chr(10), ' '), 70)}")
+        _out(args, r, "\n".join(lines) if lines else "(no steps)")
 
     elif c == "recall":
         rows = db.recall(args.workspace, args.key, kind=args.kind, tool=args.tool)

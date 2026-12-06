@@ -42,7 +42,10 @@ export function hintFor(error: string | null | undefined): string | null {
 
 type Row = Record<string, any>;
 
-export function suggest(errors: Row[], repeated: Row[], memories: Row[], resolvedBy: Row[], running: Row[]): string {
+export function suggest(
+  errors: Row[], repeated: Row[], memories: Row[], resolvedBy: Row[], running: Row[],
+  rollbackTo: Row | null = null,
+): string {
   if (errors.length === 0) {
     if (running.length) {
       const r = running[0];
@@ -72,8 +75,16 @@ export function suggest(errors: Row[], repeated: Row[], memories: Row[], resolve
       `Change the input or approach, then fork_run.`);
   }
   if (!parts.length) {
-    parts.push(hintFor(latest.error) ??
-      `Inspect span ${latest.span_id} ('${latest.name}') input and error, then fork_run with a changed plan.`);
+    const hint = hintFor(latest.error);
+    if (hint) parts.push(hint);
+    else if (!rollbackTo) {
+      parts.push(`Inspect span ${latest.span_id} ('${latest.name}') input and error, then fork_run with a changed plan.`);
+    }
+  }
+  if (rollbackTo && !resolvedBy.length) {
+    const label = rollbackTo.label ? ` ('${rollbackTo.label}')` : "";
+    parts.push(`Checkpoint ${rollbackTo.id}${label} was taken before this failure; ` +
+      `rollback() to restart from that state instead of patching the broken one.`);
   }
   if (!memories.length) parts.push("Once fixed, call remember() with the fix so future runs skip this failure.");
   return parts.join(" ");

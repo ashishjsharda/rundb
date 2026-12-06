@@ -22,7 +22,9 @@ INSTRUCTIONS = (
     "RunDB records your runs, steps and lessons in a local database. Call start_run when you begin "
     "a task, log_span after each tool call (put failures in `error`), and end_run when done. "
     "Before retrying something that failed, call what_failed. When you learn a fix or a rule, call "
-    "remember so later runs find it with search."
+    "remember so later runs find it with search. Save your working state with checkpoint at safe "
+    "points; when a change goes wrong, rollback to the last good checkpoint instead of patching "
+    "the broken state."
 )
 
 
@@ -142,8 +144,45 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": _obj({"run_id": _s("string", "Run id.")}, ["run_id"]),
     },
     {
+        "name": "checkpoint",
+        "description": "Snapshot your working state (a JSON object) at a safe point of a run, so you can roll back to it.",
+        "inputSchema": _obj({
+            "run_id": _s("string", "Run id."),
+            "state": _s("object", "Full state, or the keys to change when merge is true (null removes a key)."),
+            "label": _s("string", "Name for this point, e.g. 'tests-green'."),
+            "merge": _s("boolean", "Merge into the current state instead of replacing it."),
+        }, ["run_id"]),
+    },
+    {
+        "name": "get_state",
+        "description": "A run's current state (inherited across forks and rollbacks), plus its checkpoints.",
+        "inputSchema": _obj({"run_id": _s("string", "Run id.")}, ["run_id"]),
+    },
+    {
+        "name": "rollback",
+        "description": "Start a new run from an earlier checkpoint. Nothing is deleted; the failed attempt stays in history.",
+        "inputSchema": _obj({
+            "run_id": _s("string", "Run to roll back."),
+            "to": _s("string", "Checkpoint id or label. Default: last checkpoint before the latest error."),
+            "goal": _s("string", "Goal for the new run."),
+        }, ["run_id"]),
+    },
+    {
+        "name": "diff_state",
+        "description": "What changed between two states. Each side is a checkpoint id or a run id (its current state).",
+        "inputSchema": _obj({
+            "a": _s("string", "Checkpoint or run id (before)."),
+            "b": _s("string", "Checkpoint or run id (after)."),
+        }, ["a", "b"]),
+    },
+    {
+        "name": "replay",
+        "description": "How a run got here: every step and checkpoint on its path through forks and rollbacks, oldest first.",
+        "inputSchema": _obj({"run_id": _s("string", "Run id.")}, ["run_id"]),
+    },
+    {
         "name": "sql",
-        "description": "Read-only SQL over tables workspaces, runs, spans, artifacts, memories, chunks, events.",
+        "description": "Read-only SQL over tables workspaces, runs, spans, artifacts, memories, chunks, events, checkpoints.",
         "inputSchema": _obj({
             "query": _s("string", "A SELECT statement. Use ? placeholders."),
             "params": {"type": "array", "description": "Values for ? placeholders.", "items": {}},
@@ -194,6 +233,14 @@ class Server:
             "search": self._search,
             "list_runs": lambda a: self.db.list_runs(a.get("workspace"), a.get("status"), a.get("limit", 10)),
             "get_run": lambda a: {"run": self.db.get_run(a["run_id"]), "spans": self.db.spans(a["run_id"])},
+            "checkpoint": lambda a: {"checkpoint_id": self.db.checkpoint(
+                a["run_id"], a.get("state"), a.get("label"), merge=bool(a.get("merge")))},
+            "get_state": lambda a: {"state": self.db.state(a["run_id"]), "checkpoints": [
+                {k: c[k] for k in ("id", "run_id", "label", "sha256", "created_at")}
+                for c in self.db.checkpoints(a["run_id"], lineage=True)]},
+            "rollback": lambda a: self.db.rollback(a["run_id"], a.get("to"), goal=a.get("goal")),
+            "diff_state": lambda a: self.db.diff_state(a["a"], a["b"]),
+            "replay": lambda a: self.db.replay(a["run_id"]),
             "sql": lambda a: self.db.sql(a["query"], a.get("params") or [], readonly=True),
         }
 

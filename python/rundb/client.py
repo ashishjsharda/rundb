@@ -56,6 +56,7 @@ class Run:
     started_at: str
     ended_at: str | None
     meta: str = field(default="{}")
+    from_checkpoint_id: str | None = None
 
     def __str__(self) -> str:  # lets a Run be passed anywhere a run id is expected
         return self.id
@@ -233,17 +234,21 @@ class RunDB:
         *,
         branch_name: str | None = None,
         meta: Any = None,
+        _from_checkpoint: str | None = None,
     ) -> Run:
         """Start a run. Returns a Run (str(run) is its id)."""
         with self.batch():
             wid = self.workspace(workspace)
             rid = new_id("run")
             ts = now_iso()
-            self._insert("runs", {
+            cols = {
                 "id": rid, "workspace_id": wid, "parent_run_id": _rid(parent_run_id),
                 "branch_name": branch_name or "main", "status": "running", "goal": goal,
                 "model": model, "started_at": ts, "meta": to_json(meta),
-            })
+            }
+            if _from_checkpoint:
+                cols["from_checkpoint_id"] = _from_checkpoint
+            self._insert("runs", cols)
             self._event(rid, "info", "run started", {"goal": goal, "model": model})
         return self.get_run(rid)
 
@@ -329,22 +334,33 @@ class RunDB:
         *,
         branch_name: str | None = None,
         model: str | None = None,
+        from_checkpoint: str | None = None,
     ) -> Run:
         """Branch a run: new run linked by parent_run_id. Spans are NOT copied.
 
+        from_checkpoint: a checkpoint id or label in this run's lineage. The new run starts
+        from that checkpoint's state (see rollback()). Otherwise it inherits the parent's
+        state as of the fork.
         If the parent is still running it is closed with status 'forked'.
         """
         parent = self.get_run(run_id)
         with self.batch():
+            cp = self.get_checkpoint(from_checkpoint, run=parent.id) if from_checkpoint else None
             n = self.conn.execute("SELECT count(*) FROM runs WHERE parent_run_id = ?",
                                   (parent.id,)).fetchone()[0]
+            prefix = "rollback" if cp else "fork"
             child = self.start_run(
                 parent.workspace_id,
                 goal=goal or parent.goal,
                 model=model or parent.model,
                 parent_run_id=parent.id,
-                branch_name=branch_name or f"fork-{n + 1}",
+                branch_name=branch_name or f"{prefix}-{n + 1}",
+                _from_checkpoint=cp["id"] if cp else None,
             )
+            if cp:
+                self._event(child.id, "info",
+                            f"started from checkpoint {cp['id']}" + (f" ({cp['label']})" if cp["label"] else ""),
+                            {"checkpoint_id": cp["id"], "checkpoint_run_id": cp["run_id"]})
             if parent.status == "running":
                 self.end_run(parent.id, "forked", f"forked into {child.id}")
             else:
@@ -847,6 +863,12 @@ class RunDB:
             )
 
         memories = self._related_fixes(errors, repeated, wid) if errors else []
+        rollback_to = None
+        if scope["type"] == "run" and errors:
+            good = self._last_good_checkpoint(tid)
+            if good:
+                rollback_to = {"id": good["id"], "run_id": good["run_id"], "label": good["label"],
+                               "created_at": good["at"]}
         if tool:
             scope["tool"] = tool
         if version:
@@ -860,7 +882,8 @@ class RunDB:
             "related_memories": memories,
             "resolved_by": resolved_by,
             "running": running,
-            "suggested_next_step": suggest(errors, repeated, memories, resolved_by, running),
+            "rollback_to": rollback_to,
+            "suggested_next_step": suggest(errors, repeated, memories, resolved_by, running, rollback_to),
         }
 
     def _related_fixes(
@@ -899,6 +922,202 @@ class RunDB:
         out.sort(key=lambda m: m["stale"])  # stable: fresh fixes first, ranking kept otherwise
         return out
 
+    # ------------------------------------------------------------------ state: checkpoints
+
+    def checkpoint(
+        self,
+        run_id: RunLike,
+        state: dict[str, Any] | None = None,
+        label: str | None = None,
+        *,
+        merge: bool = False,
+    ) -> str:
+        """Snapshot the agent's working state at this point of the run. Returns checkpoint id.
+
+        state: a JSON object (dict). merge=True shallow-merges it into the run's current
+        state (keys set to None are removed); state=None with merge=True re-snapshots the
+        current state, e.g. to put a label on it. Checkpoints are append-only.
+        """
+        rid = _rid(run_id)
+        with self.batch():
+            run = self.get_run(rid)
+            if run.status != "running":
+                raise RunDBError(f"run {rid} already ended with status {run.status!r}; fork it to continue")
+            if merge:
+                new = self.state(rid)
+                for k, v in (state or {}).items():
+                    if v is None:
+                        new.pop(k, None)
+                    else:
+                        new[k] = v
+            else:
+                if state is None:
+                    raise RunDBError("state is required unless merge=True")
+                new = state
+            if not isinstance(new, dict):
+                raise RunDBError(f"state must be a JSON object (dict), got {type(new).__name__}")
+            text = canonical_json(new)
+            last = self._one("SELECT id FROM spans WHERE run_id = ? ORDER BY rowid DESC LIMIT 1", (rid,))
+            cid = new_id("cp")
+            sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            self._insert("checkpoints", {
+                "id": cid, "run_id": rid, "span_id": last["id"] if last else None, "label": label,
+                "state": text, "sha256": sha, "created_at": now_iso(),
+            })
+            self._event(rid, "info", "checkpoint" + (f" {label}" if label else "") + f" ({len(new)} keys)",
+                        {"checkpoint_id": cid, "sha256": sha})
+        return cid
+
+    def get_checkpoint(self, id_or_label: str, *, run: RunLike | None = None) -> dict[str, Any]:
+        """A checkpoint by id, or by label (latest with that label in `run`'s lineage)."""
+        row = self._one("SELECT * FROM checkpoints WHERE id = ?", (id_or_label,))
+        lineage_ids = [r.id for r in self.lineage(run)] if run is not None else None
+        if row is None and lineage_ids:
+            marks = ",".join("?" for _ in lineage_ids)
+            row = self._one(f"SELECT * FROM checkpoints WHERE label = ? AND run_id IN ({marks}) "
+                            f"ORDER BY rowid DESC LIMIT 1", (id_or_label, *lineage_ids))
+        if row is None:
+            raise RunDBError(f"checkpoint not found: {id_or_label}")
+        if lineage_ids is not None and row["run_id"] not in lineage_ids:
+            raise RunDBError(f"checkpoint {row['id']} is not in the lineage of run {_rid(run)}")
+        row["state"] = json.loads(row["state"])
+        return row
+
+    def checkpoints(self, run_id: RunLike, *, lineage: bool = False) -> list[dict[str, Any]]:
+        """Checkpoints of a run (or of its whole lineage, oldest first), with parsed state."""
+        ids = [r.id for r in self.lineage(run_id)] if lineage else [_rid(run_id)]
+        marks = ",".join("?" for _ in ids)
+        rows = self._all(f"SELECT * FROM checkpoints WHERE run_id IN ({marks}) ORDER BY created_at, rowid", ids)
+        for r in rows:
+            r["state"] = json.loads(r["state"])
+        return rows
+
+    def _head_checkpoint(self, run_id: str) -> dict[str, Any] | None:
+        """The checkpoint that defines a run's current state: the last checkpoint on its
+        effective path (the same path replay() walks)."""
+        run = self.get_run(run_id)
+        before: str | None = None
+        for _ in range(1000):
+            q, params = "SELECT * FROM checkpoints WHERE run_id = ?", [run.id]
+            if before is not None:
+                q += " AND created_at <= ?"
+                params.append(before)
+            row = self._one(q + " ORDER BY rowid DESC LIMIT 1", params)
+            if row:
+                return row
+            if run.from_checkpoint_id:
+                return self._one("SELECT * FROM checkpoints WHERE id = ?", (run.from_checkpoint_id,))
+            if not run.parent_run_id:
+                return None
+            before = run.started_at
+            run = self.get_run(run.parent_run_id)
+        return None
+
+    def state(self, run_id: RunLike) -> dict[str, Any]:
+        """The run's current state: its latest checkpoint, else what it inherited from the
+        checkpoint it was rolled back to, else its parent's state at fork time. {} if none."""
+        row = self._head_checkpoint(_rid(run_id))
+        return json.loads(row["state"]) if row else {}
+
+    def rollback(
+        self,
+        run_id: RunLike,
+        to: str | None = None,
+        *,
+        goal: str | None = None,
+        branch_name: str | None = None,
+    ) -> Run:
+        """Start a new run from an earlier checkpoint. Nothing is deleted: the failed attempt
+        stays in the lineage (so what_failed() still sees it) and the new run's state starts
+        from the checkpoint.
+
+        to: checkpoint id or label in the run's lineage. Default: the last checkpoint taken
+        before the most recent error on the run's path (or the latest checkpoint if no error).
+        """
+        rid = _rid(run_id)
+        if to is None:
+            target = self._last_good_checkpoint(rid)
+            if target is None:
+                raise RunDBError(f"no checkpoint to roll back to in the lineage of {rid}")
+            to = target["id"]
+        return self.fork_run(rid, goal, branch_name=branch_name, from_checkpoint=to)
+
+    def _last_good_checkpoint(self, run_id: str) -> dict[str, Any] | None:
+        steps = self.replay(run_id)["steps"]
+        last_error = max((i for i, s in enumerate(steps) if s["type"] == "span" and s.get("error")), default=None)
+        limit = last_error if last_error is not None else len(steps)
+        good = [s for s in steps[:limit] if s["type"] == "checkpoint"]
+        return good[-1] if good else None
+
+    def diff_state(self, a: str | RunLike, b: str | RunLike) -> dict[str, Any]:
+        """Compare two states. a / b: checkpoint ids, or run ids (their current state).
+        Nested objects are compared key by key (dotted paths); lists and scalars as values."""
+        sa, sb = self._resolve_state(a), self._resolve_state(b)
+        added, removed, changed = {}, {}, {}
+        _diff(sa, sb, "", added, removed, changed)
+        return {"a": _rid(a), "b": _rid(b), "equal": not (added or removed or changed),
+                "added": added, "removed": removed, "changed": changed}
+
+    def _resolve_state(self, ref: str | RunLike) -> dict[str, Any]:
+        key = _rid(ref) or ""
+        row = self._one("SELECT state FROM checkpoints WHERE id = ?", (key,))
+        if row:
+            return json.loads(row["state"])
+        if self._one("SELECT 1 FROM runs WHERE id = ?", (key,)):
+            return self.state(key)
+        raise RunDBError(f"no checkpoint or run with id {key!r}")
+
+    def replay(self, run_id: RunLike) -> dict[str, Any]:
+        """The effective history of a run, oldest first: the steps of every ancestor up to the
+        point this run branched off (the checkpoint for a rollback, the fork time otherwise),
+        then the run's own steps. Abandoned work after a rollback point is left out (it is
+        still in lineage() and what_failed()). Each step is a span or a checkpoint."""
+        rid = _rid(run_id)
+        segments: list[tuple[Run, dict[str, Any] | None]] = []  # (run, cut) newest first
+        run = self.get_run(rid)
+        cut: dict[str, Any] | None = None
+        for _ in range(1000):
+            segments.append((run, cut))
+            if run.from_checkpoint_id:
+                cp = self._one("SELECT id, run_id FROM checkpoints WHERE id = ?", (run.from_checkpoint_id,))
+                cut = {"checkpoint_id": cp["id"]}
+                run = self.get_run(cp["run_id"])
+            elif run.parent_run_id:
+                cut = {"before": run.started_at}
+                run = self.get_run(run.parent_run_id)
+            else:
+                break
+        steps: list[dict[str, Any]] = []
+        path: list[dict[str, Any]] = []
+        for seg_run, seg_cut in reversed(segments):
+            own = self._run_steps(seg_run.id)
+            if seg_cut and "checkpoint_id" in seg_cut:
+                idx = next(i for i, s in enumerate(own) if s["type"] == "checkpoint" and s["id"] == seg_cut["checkpoint_id"])
+                own = own[: idx + 1]
+            elif seg_cut:
+                own = [s for s in own if s["at"] <= seg_cut["before"]]
+            path.append({"run_id": seg_run.id, "branch_name": seg_run.branch_name, "status": seg_run.status,
+                         "steps": len(own), "until": seg_cut})
+            steps.extend(own)
+        return {"run_id": rid, "path": path, "steps": steps}
+
+    def _run_steps(self, run_id: str) -> list[dict[str, Any]]:
+        """Spans and checkpoints of one run in trace order (a checkpoint follows its span)."""
+        spans = self._all("SELECT id, kind, name, version, input, output, error, started_at AS at "
+                          "FROM spans WHERE run_id = ? ORDER BY started_at, rowid", (run_id,))
+        cps = self._all("SELECT id, span_id, label, sha256, created_at AS at FROM checkpoints "
+                        "WHERE run_id = ? ORDER BY rowid", (run_id,))
+        after: dict[str | None, list[dict[str, Any]]] = {}
+        for c in cps:
+            after.setdefault(c.pop("span_id"), []).append({"type": "checkpoint", "run_id": run_id, **c})
+        out = [*after.pop(None, [])]
+        for s in spans:
+            out.append({"type": "span", "run_id": run_id, **s})
+            out.extend(after.pop(s["id"], []))
+        for rest in after.values():  # span ordering edge cases: never drop a checkpoint
+            out.extend(rest)
+        return out
+
     # ------------------------------------------------------------------ raw SQL
 
     def sql(self, query: str, params: Sequence[Any] | dict[str, Any] = (), *, readonly: bool = False) -> list[dict[str, Any]]:
@@ -911,6 +1130,36 @@ class RunDB:
             finally:
                 if readonly:
                     self.conn.execute("PRAGMA query_only = OFF")
+
+
+def canonical_json(value: Any) -> str:
+    """Stable JSON for hashing: sorted keys, no spaces, integral floats written as ints.
+    Matches canonicalJson() in the TypeScript client."""
+    return json.dumps(_canon(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False)
+
+
+def _canon(v: Any) -> Any:
+    if isinstance(v, float) and v.is_integer():
+        return int(v)
+    if isinstance(v, dict):
+        return {str(k): _canon(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_canon(x) for x in v]
+    return v
+
+
+def _diff(a: Any, b: Any, prefix: str, added: dict, removed: dict, changed: dict) -> None:
+    for k in sorted(set(a) | set(b)):
+        path = f"{prefix}{k}"
+        if k not in b:
+            removed[path] = a[k]
+        elif k not in a:
+            added[path] = b[k]
+        elif isinstance(a[k], dict) and isinstance(b[k], dict):
+            _diff(a[k], b[k], path + ".", added, removed, changed)
+        elif _canon(a[k]) != _canon(b[k]):
+            changed[path] = {"from": a[k], "to": b[k]}
 
 
 def _split(text: str, size: int = 2000) -> list[str]:

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.0
+
+Versioned agent state: Git-style checkpoints and rollback for what an agent is holding in its head.
+
+- **`checkpoint(run, state, label=None, merge=False)`** saves a full JSON snapshot of the agent's working state at a point in the trace. `merge=True` changes only some keys (`None`/`null` removes one). Checkpoints are append-only, hashed with canonical JSON (the same hash in Python and TypeScript) and tied to the last span of the run.
+- **`state(run)`** returns the current state. Forks inherit their parent's state as of the fork; rollbacks start from their checkpoint.
+- **`rollback(run, to=None)`** starts a new run from an earlier checkpoint (id or label). Nothing is deleted: the failed attempt stays in the lineage, so `what_failed()` still sees it. With no target it picks the last checkpoint taken before the most recent error. `fork_run(..., from_checkpoint=)` does the same with fork naming.
+- **`diff_state(a, b)`** compares two checkpoints or runs key by key, with dotted paths for nested objects.
+- **`replay(run)`** returns the effective history across forks and rollbacks: every span and checkpoint on the path that led to this run, leaving out work abandoned by a rollback.
+- `what_failed()` on a run now returns `rollback_to` and mentions it in the suggested next step.
+- CLI: `checkpoint`, `state`, `checkpoints`, `rollback`, `diff`, `replay`. MCP tools: `checkpoint`, `get_state`, `rollback`, `diff_state`, `replay`. TypeScript: `checkpoint`, `state`, `checkpoints`, `getCheckpoint`, `rollback`, `diffState`, `replay`, `canonicalJson`.
+- Migration 003 adds the `checkpoints` table and `runs.from_checkpoint_id`, and upgrades existing databases in place.
+- New example: `examples/rollback_demo.py`.
+
 ## 0.2.0
 
 Built from early user feedback.

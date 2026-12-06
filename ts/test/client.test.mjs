@@ -14,10 +14,10 @@ test("creates file, migrates, schema copies match canonical", () => {
   const p = join(mkdtempSync(join(tmpdir(), "rundb-")), "a", "b", "agent.db");
   const db = connect(p);
   assert.ok(existsSync(p));
-  assert.equal(db.schemaVersion, 2);
+  assert.equal(db.schemaVersion, 3);
   db.close();
-  assert.equal(connect(p).schemaVersion, 2);
-  for (const f of ["001_init.sql", "002_fixes_and_env.sql"]) {
+  assert.equal(connect(p).schemaVersion, 3);
+  for (const f of ["001_init.sql", "002_fixes_and_env.sql", "003_checkpoints.sql"]) {
     const canonical = readFileSync(join(here, "..", "..", "schema", f));
     assert.deepEqual(readFileSync(join(here, "..", "migrations", f)), canonical);
   }

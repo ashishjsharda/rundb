@@ -209,7 +209,7 @@ def test_v1_database_upgrades_in_place(tmp_path):
     conn.close()
 
     d = connect(path, fingerprint=False)
-    assert d.schema_version == 2
+    assert d.schema_version == 3
     assert d.spans("run_1")[0]["version"] is None
     assert d.recall("app")[0]["key"] == "k"
     assert d.what_failed("run_1")["errors"][0]["span_id"] == "spn_1"

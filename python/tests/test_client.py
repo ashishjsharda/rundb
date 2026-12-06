@@ -27,14 +27,14 @@ def test_creates_file_and_migrates(tmp_path):
     assert not path.exists()
     d = connect(path)
     assert path.exists()
-    assert d.schema_version == 2
+    assert d.schema_version == 3
     tables = {r["name"] for r in d.sql("SELECT name FROM sqlite_master WHERE type='table'")}
     for t in ("workspaces", "runs", "spans", "artifacts", "memories", "chunks", "events", "search_index"):
         assert t in tables
     d.close()
     # re-open is a no-op migration
     d2 = connect(path)
-    assert d2.schema_version == 2
+    assert d2.schema_version == 3
     d2.close()
 
 

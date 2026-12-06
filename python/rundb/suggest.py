@@ -63,6 +63,7 @@ def suggest(
     memories: list[dict[str, Any]],
     resolved_by: list[dict[str, Any]],
     running: list[dict[str, Any]],
+    rollback_to: dict[str, Any] | None = None,
 ) -> str:
     if not errors:
         if running:
@@ -92,9 +93,16 @@ def suggest(
 
     if not parts:
         hint = hint_for(latest.get("error"))
-        parts.append(hint or (f"Inspect span {latest['span_id']} ('{latest['name']}') input and error, "
-                              f"then fork_run with a changed plan."))
+        if hint:
+            parts.append(hint)
+        elif not rollback_to:
+            parts.append(f"Inspect span {latest['span_id']} ('{latest['name']}') input and error, "
+                         f"then fork_run with a changed plan.")
 
+    if rollback_to and not resolved_by:
+        label = f" ('{rollback_to['label']}')" if rollback_to.get("label") else ""
+        parts.append(f"Checkpoint {rollback_to['id']}{label} was taken before this failure; "
+                     f"rollback() to restart from that state instead of patching the broken one.")
     if not memories:
         parts.append("Once fixed, call remember() with the fix so future runs skip this failure.")
     return " ".join(parts)

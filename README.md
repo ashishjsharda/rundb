@@ -1,6 +1,6 @@
 # RunDB
 
-**A local-first database for AI agents.** One SQLite file holds every run, retry, fork, trace and lesson learned. Python SDK, TypeScript SDK, CLI and MCP server. Zero dependencies. Apache-2.0.
+**A local-first database for AI agents.** One SQLite file holds every run, retry, fork, trace, checkpoint and lesson learned. Python SDK, TypeScript SDK, CLI and MCP server. Zero dependencies. Apache-2.0.
 
 [![PyPI](https://img.shields.io/pypi/v/rundb-ai?color=blue&label=pypi)](https://pypi.org/project/rundb-ai/)
 [![Downloads](https://img.shields.io/pepy/dt/rundb-ai?label=downloads)](https://pepy.tech/project/rundb-ai)
@@ -16,6 +16,8 @@ Agents don't use databases the way people do. A single task turns into dozens of
 Most stacks keep that history in log files, which are hard to query, or in a hosted tracing product, which needs an account and a network connection. Neither gives the agent a way to ask *"has this failed before, and what fixed it?"*
 
 RunDB gives agents that memory. It lives in a single file next to your code, works offline, and every table can be queried with plain SQL.
+
+It also gives agents **version control for their own state**. Checkpoint what the agent is holding (its plan, the files it touched, the config it changed) at safe points. When a step goes wrong, roll back to a known-good checkpoint instead of patching a broken state, diff the two, and replay the path that worked.
 
 ## 30-second quickstart
 
@@ -62,7 +64,7 @@ for hit in db.search("ModuleNotFoundError"):
 | `what_failed(run_id or workspace, tool=None, version=None)` | Returns recent errors, repeated failures, known fixes (flagged if possibly stale) and forks that succeeded, plus a **suggested next step**. |
 | `sql(query, params)` | Plain SQL, for power users. |
 
-Also available: `recall`, `forget`, `add_artifact`, `add_chunk` (with an optional embedding), `similar`, `lineage`, `spans`, `events`, `abort_run`, `abort_stale`, `list_runs`, `batch()`.
+Also available: `checkpoint`, `state`, `rollback`, `diff_state`, `replay` (see [Checkpoints and rollback](#checkpoints-and-rollback)), `recall`, `forget`, `add_artifact`, `add_chunk` (with an optional embedding), `similar`, `lineage`, `spans`, `events`, `abort_run`, `abort_stale`, `list_runs`, `batch()`.
 
 ## How `what_failed()` works
 
@@ -73,6 +75,42 @@ It's deterministic: plain rules, no LLM call.
 3. **Find known fixes.** Memories saved with `fixes=<span>` store that signature. A fix whose signature matches exactly comes first (same tool preferred, but a fix saved under `pytest` still applies when `tox` fails the same way). If nothing matches exactly, it falls back to full-text search over memories.
 4. **Check staleness.** Each memory is stamped with the git commit and dependency lockfile hashes when it's saved. If a lockfile has changed since then, the fix is flagged `stale` and the suggestion says to verify it first. A new commit alone is reported but doesn't make a fix stale, since code always moves. Saving the fix again re-stamps it. Set `RUNDB_FINGERPRINT=0` to turn this off.
 5. **Suggest a next step**, in order: reuse a fork that already succeeded, apply a known fix, stop retrying something that has failed 3+ times unchanged, or a hint based on the error type (auth, timeout, missing config, missing file, and so on).
+
+## Checkpoints and rollback
+
+Agents don't only fail, they also leave a mess: a half-applied migration, a plan that no longer matches the code, a config edited three times. Retrying on top of that state usually makes it worse. RunDB lets the agent save its state as it goes and go back to a known-good point.
+
+```python
+run = db.start_run("billing", goal="add a currency column")
+db.checkpoint(run, {"schema": ["id", "amount"], "plan": ["alter", "backfill", "test"]}, label="planned")
+db.log_span(run, "write", "alter_table", input="ALTER TABLE invoices ADD currency TEXT NOT NULL")
+db.checkpoint(run, {"schema": ["id", "amount", "currency"]}, merge=True)   # change one key
+db.log_span(run, "tool", "pytest", error="IntegrityError: NOT NULL constraint failed")
+
+db.what_failed(run)["rollback_to"]          # last checkpoint before the failure
+retry = db.rollback(run, "planned")         # new run, starting from that state
+db.state(retry)                             # {"schema": ["id", "amount"], "plan": [...]}
+db.diff_state(run, retry)                   # {"changed": {"schema": {"from": [...], "to": [...]}}, ...}
+db.replay(retry)["steps"]                   # ◆ planned, then the retry's own steps
+```
+
+| Call | What it does |
+|---|---|
+| `checkpoint(run_id, state, label=None, merge=False)` | Save a JSON object as the run's state at this point in its trace. `merge=True` changes only the keys you pass (`None` removes one). Returns the checkpoint id. |
+| `state(run_id)` | The run's current state. A fork inherits its parent's state as of the fork, and a rollback starts from its checkpoint. `{}` if there is none. |
+| `rollback(run_id, to=None, goal=None)` | Start a new run from a checkpoint (id or label) in the run's lineage. With no `to`, it uses the last checkpoint before the most recent error. |
+| `diff_state(a, b)` | Compare two checkpoints or runs. Returns `added`, `removed` and `changed`, with dotted paths for nested keys. |
+| `replay(run_id)` | Every span and checkpoint on the path that led to this run, oldest first, across forks and rollbacks. |
+| `checkpoints(run_id, lineage=False)`, `get_checkpoint(id_or_label, run=)` | List or fetch checkpoints. |
+
+The design follows the rest of RunDB:
+
+- **Rollback never deletes.** It starts a new run with `parent_run_id` pointing at the failed run and `from_checkpoint_id` pointing at the checkpoint. The broken attempt stays in the lineage, so `what_failed()` still sees it and the agent doesn't repeat it.
+- **Checkpoints are append-only** (triggers reject updates and deletes) and store full snapshots, not patches, so every one can be read on its own with plain SQL.
+- **Hashes match across languages.** Each snapshot is hashed as canonical JSON (sorted keys, no whitespace, integral floats written as integers), so Python and TypeScript agents on the same file agree on whether two states are equal.
+- **`replay()` shows the effective path.** Work the agent abandoned by rolling back is left out. Use `lineage()` to see everything.
+
+Try `python examples/rollback_demo.py`.
 
 ## Use it from your coding agent (MCP)
 
@@ -85,7 +123,7 @@ claude mcp add rundb -- rundb mcp        # Claude Code (uses ./agent.db)
 { "mcpServers": { "rundb": { "command": "rundb", "args": ["mcp"], "env": { "RUNDB_PATH": "agent.db" } } } }
 ```
 
-**Tools:** `start_run`, `log_span`, `end_run`, `fork_run`, `what_failed`, `remember`, `recall`, `search`, `list_runs`, `get_run`, `sql` (read-only). Each one has a strict JSON schema and a one-line description, so an agent can call it without reading any docs.
+**Tools:** `start_run`, `log_span`, `end_run`, `fork_run`, `what_failed`, `remember`, `recall`, `search`, `list_runs`, `get_run`, `checkpoint`, `get_state`, `rollback`, `diff_state`, `replay`, `sql` (read-only). Each one has a strict JSON schema and a one-line description, so an agent can call it without reading any docs.
 
 **Resources:** `rundb://workspace/{id}/latest-failures` and `rundb://run/{id}`.
 
@@ -102,6 +140,12 @@ rundb search "..." [--since 2h]   full-text search
 rundb failed [run_id|workspace]   errors, repeats and the suggested next step
 rundb sql "select ..."            read-only unless --write
 rundb abort <run_id> | --stale 1h clean up runs whose process died
+rundb checkpoint <run_id> '{"k": 1}' [--label l] [--merge]   save state (- reads stdin)
+rundb state <run_id>              current state as JSON
+rundb checkpoints <run_id> [--lineage]
+rundb rollback <run_id> [to]      new run from a checkpoint (default: last one before the error)
+rundb diff <a> <b>                compare two checkpoints or runs
+rundb replay <run_id>             the path that led to this run
 rundb start/span/end/fork/remember/recall   drive it from shell scripts
 rundb mcp                         MCP server on stdio
 ```
@@ -126,28 +170,35 @@ const retry = db.forkRun(run, "install deps first");
 db.remember("my-repo", "tests.setup", "pip install -r requirements.txt first", { kind: "constraint" });
 db.endRun(retry, "succeeded");
 console.log(db.whatFailed("my-repo").suggested_next_step);
+
+const cp = db.checkpoint(retry, { plan: ["install", "test"] }, "planned");
+db.checkpoint(retry, { step: 2 }, null, { merge: true });
+const again = db.rollback(retry, "planned");   // state(again) == { plan: [...] }
+console.log(db.diffState(cp, retry), db.replay(again).steps);
 ```
 
 A Python agent and a TypeScript agent can share the same `agent.db`, and CI tests both directions.
 
 ## Data model
 
-Seven tables, defined in [`schema/`](schema/) (migrations are applied automatically on open):
+Eight tables, defined in [`schema/`](schema/) (migrations are applied automatically on open):
 
 ```
 workspaces(id, name, created_at, meta)
-runs(id, workspace_id, parent_run_id, branch_name, status, goal, model, started_at, ended_at, meta)
+runs(id, workspace_id, parent_run_id, branch_name, status, goal, model, started_at, ended_at, meta,
+     from_checkpoint_id)
 spans(id, run_id, parent_span_id, kind, name, version, input, output, error, tokens_in, tokens_out, started_at, ended_at, meta)
 artifacts(id, run_id, span_id, type, path_or_uri, mime, sha256, text_preview, meta)
 memories(id, workspace_id, source_run_id, kind, key, value, confidence, expires_at, created_at,
          tool, tool_version, error_signature, fixes_span_id, env)
 chunks(id, workspace_id, run_id, memory_id, artifact_id, text, embedding)
 events(id, run_id, ts, level, message, payload)
+checkpoints(id, run_id, span_id, label, state, sha256, created_at)
 ```
 
 The schema enforces a few rules:
 
-- **Append-heavy.** A trigger rejects any update to a run except `status`, `ended_at` and `meta`. `events` rejects all updates and deletes.
+- **Append-heavy.** A trigger rejects any update to a run except `status`, `ended_at` and `meta`. `events` and `checkpoints` reject all updates and deletes.
 - **Forks link, they don't copy.** Walk `parent_run_id` (or call `lineage()`) to see how a run got to where it is.
 - **Memories outlive runs.** Failed runs keep their traces, and memories are never tied to a run's lifetime.
 - **Crash-safe.** If a process dies mid-run, its committed spans survive and the run stays `running`. `rundb abort --stale 1h` or `abort_stale()` closes it.
@@ -205,8 +256,8 @@ Ideas and issues are welcome.
 ## Development
 
 ```bash
-pip install -e "python[dev]" && pytest python/tests      # Python: 46 tests
-cd ts && npm install && npm test                          # TypeScript: 17 tests, incl. Python interop
+pip install -e "python[dev]" && pytest python/tests      # Python: 57 tests
+cd ts && npm install && npm test                          # TypeScript: 20 tests, incl. Python interop
 python bench/bench.py
 ```
 
