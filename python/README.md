@@ -13,30 +13,23 @@ Every run, retry, fork, trace and lesson learned, in one SQLite file.
 
 ---
 
-## Why RunDB?
+## What it is
 
-Agents fail, retry and branch dozens of times per task, then the next agent
-starts from zero and makes the same mistake again.
+Coding agents retry the same failing step, and the next agent starts from zero and
+repeats it. RunDB records every run, retry, fork and fix in one SQLite file, so
+an agent can ask what already failed, what fixed it, and roll its state back to a
+known-good point.
 
-RunDB gives agents a memory they can query:
-
-- 🗂 **One file, zero setup.** SQLite under the hood. Works offline. No server.
-- 🔁 **Runs, retries and forks.** Every attempt is kept and linked to the one
-  it came from.
-- 🔎 **Full-text search** over every step, error and memory. Hits come back
-  with `run_id` and `span_id`.
-- 🧠 **Memories that outlive failed runs**, so the fix is found next time.
-- 🩺 **`what_failed()`** returns recent errors, known fixes and a suggested next step.
-- 🎯 **Exact fix matching.** Save a fix with `fixes=<failed span>` and it's found the
-  next time the same error appears, even from a different tool.
-- ⏳ **Stale-fix detection.** Fixes are stamped with your git commit and lockfile hashes,
-  and flagged when your dependencies change.
-- ⏪ **Checkpoints and rollback.** Save the agent's working state at safe points,
-  roll back to a known-good one when a step breaks things, diff two states and
-  replay the path that worked. Nothing is ever deleted.
-- 🔌 **MCP server built in**, so Claude Code, Cursor and other agents can use
-  it with no glue code.
-- 📦 **Zero dependencies.** Pure Python standard library.
+- **One file, no server.** SQLite with full-text search. Works offline.
+- **Runs, retries and forks**, each linked to the attempt it came from.
+- **Search** over every step, error and memory. Hits return `run_id` and `span_id`.
+- **`what_failed()`** returns recent errors, known fixes and a suggested next step.
+- **Fixes linked to failures.** `remember(..., fixes=<span>)` is matched the next time
+  the same error shows up, from any tool, and flagged as stale when your lockfiles change.
+- **Checkpoints and rollback** (0.3). `checkpoint()` saves the agent's state;
+  `rollback()` starts a new run from a known-good checkpoint. Nothing is deleted.
+- **MCP server**, so Claude Code, Cursor and other agents can use it directly.
+- **No dependencies.** Python standard library only.
 
 ## Install
 

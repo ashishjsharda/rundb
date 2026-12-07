@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1 (Python only)
+
+- Rewrote the PyPI description in plain language. No code changes.
+- Fixed the TypeScript/Python interop test on Windows (CRLF line endings).
+
 ## 0.3.0
 
 Versioned agent state: Git-style checkpoints and rollback for what an agent is holding in its head.
