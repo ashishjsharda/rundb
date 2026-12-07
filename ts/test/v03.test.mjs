@@ -78,7 +78,7 @@ print(hashlib.sha256(canonical_json(state).encode()).hexdigest())
 print(json.dumps(db.state(${JSON.stringify(run.id)}), sort_keys=True))
 print(db.rollback(${JSON.stringify(run.id)}, "ts").from_checkpoint_id)`], { encoding: "utf8" });
   assert.equal(out.status, 0, out.stderr);
-  const [pySha, pyState, fromCp] = out.stdout.trim().split("\n");
+  const [pySha, pyState, fromCp] = out.stdout.trim().split(/\r?\n/);
   assert.equal(pySha, sha);
   assert.deepEqual(JSON.parse(pyState), state);
   assert.equal(fromCp, cp);
